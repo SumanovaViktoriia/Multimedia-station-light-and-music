@@ -24,7 +24,7 @@ import sounddevice as sd
 
 import config
 import music_led as ml
-from arduino import SKETCH_VERSION, Arduino, ArduinoError, steam_byte
+from arduino import Arduino, ArduinoError, steam_byte
 
 # --- одиночный диод (частые биты) ---
 SINGLE_BEAT_K = 1.35
@@ -50,7 +50,15 @@ AUTO_KEYS = ("a", "ф")
 SHUFFLE_KEYS = ("r", "к")
 PLAY_KEYS = ("p", "з")
 STEAM_KEYS = ("s", "ы")
+FOG_KEYS = ("t", "е")   # туман / режим пара
+STRIP_KEYS = ("l", "д")  # яркость ленты во время песни
 RANDOM_WORDS = ("r", "random", "к", "случайный")
+FOG_MODE_ALIASES = {
+    "off": "off",
+    "low": "low",
+    "normal": "normal",
+    "high": "high",
+}
 
 
 def bass_energy(mag: np.ndarray, freqs: np.ndarray, lo: float, hi: float) -> float:
@@ -162,6 +170,55 @@ class FogBassDropTrigger:
         return 0
 
 
+class FogControl:
+    """Режим пара в песнях: off / low / normal / high."""
+
+    def __init__(self, mode: str, enabled: bool, mult: float, cooldown: float, duration: float) -> None:
+        self.mode = mode
+        self.enabled = enabled
+        self.mult = mult
+        self.cooldown = cooldown
+        self.duration = duration
+
+    @classmethod
+    def from_settings(cls, cfg: config.Settings) -> FogControl:
+        return cls(cfg.fog_mode, cfg.fog_enabled, cfg.fog_mult, cfg.fog_cooldown, cfg.fog_duration)
+
+    def set_mode(self, mode: str) -> None:
+        preset = config.FOG_PRESETS[mode]
+        self.mode = mode
+        self.enabled = preset["enabled"]
+        self.mult = float(preset["mult"])
+        self.cooldown = float(preset["cooldown"])
+        self.duration = float(preset["duration"])
+
+    def cycle(self) -> None:
+        order = list(config.FOG_MODES)
+        self.set_mode(order[(order.index(self.mode) + 1) % len(order)])
+
+    def describe(self) -> str:
+        return config.FOG_MODE_NAMES[self.mode]
+
+
+class PlayBright:
+    """Яркость ленты во время песни (доля от max_bright)."""
+
+    def __init__(self, brightness: float, max_bright: int, num_leds: int) -> None:
+        self.brightness = brightness
+        self.max_bright = max_bright
+        self.num_leds = num_leds
+
+    def apply(self) -> None:
+        level = max(1, int(round(self.max_bright * self.brightness)))
+        ml.configure(self.num_leds, level)
+
+    def restore(self) -> None:
+        ml.configure(self.num_leds, self.max_bright)
+
+    def describe(self) -> str:
+        return f"{self.brightness:g}"
+
+
 class Idle:
     """Фон, пока музыка не играет. Крутится в своём потоке."""
 
@@ -205,7 +262,7 @@ class Idle:
     def describe(self) -> str:
         if self.mode == "off":
             return "выкл"
-        return f"{self.mode}, яркость {self.brightness:g}, скорость {self.speed:g}"
+        return f"{self.mode}, {self.brightness:g}, скорость {self.speed:g}"
 
     def _run(self) -> None:
         last = time.monotonic()
@@ -318,14 +375,23 @@ def _want_stop() -> bool:
     return STOP_KEY.pressed()
 
 
-def play(board: Arduino, cfg: config.Settings, data: np.ndarray, fs: int, mode: str) -> bool:
+def play(
+    board: Arduino,
+    cfg: config.Settings,
+    data: np.ndarray,
+    fs: int,
+    mode: str,
+    fog_ctrl: FogControl,
+    play_bright: PlayBright,
+) -> bool:
     """True — трек доиграл, False — остановили сами (остаёмся в меню)."""
+    play_bright.apply()
     ml.reset()
     effect = ml.EFFECTS[mode]
     normalizer = ml.VolumeNormalizer()
     beat_led = SingleLedBeat() if cfg.led_enabled else None
-    fog = FogBassDropTrigger(cfg.fog_mult, cfg.fog_cooldown) if cfg.fog_enabled else None
-    steam = steam_byte(cfg.fog_duration)
+    fog = FogBassDropTrigger(fog_ctrl.mult, fog_ctrl.cooldown) if fog_ctrl.enabled else None
+    steam = steam_byte(fog_ctrl.duration)
 
     current = 0
     finished = False
@@ -366,25 +432,36 @@ def play(board: Arduino, cfg: config.Settings, data: np.ndarray, fs: int, mode: 
         volume = normalizer.process(chunk, cfg.sensitivity)
         board.show(effect(volume), single, steam if fog_click else 0)
 
-    with sd.OutputStream(
-        samplerate=fs,
-        channels=data.shape[1],
-        callback=callback,
-        blocksize=ml.BLOCKSIZE,
-    ) as stream:
-        while stream.active and not finished:
-            if _want_stop():
-                stopped = True
-                stream.stop()
-                break
-            time.sleep(0.1)
+    try:
+        with sd.OutputStream(
+            samplerate=fs,
+            channels=data.shape[1],
+            callback=callback,
+            blocksize=ml.BLOCKSIZE,
+        ) as stream:
+            while stream.active and not finished:
+                if _want_stop():
+                    stopped = True
+                    stream.stop()
+                    break
+                time.sleep(0.1)
+    finally:
+        play_bright.restore()
     return not stopped
 
 
 DONE, STOPPED, FAILED = "done", "stopped", "failed"
 
 
-def play_track(board: Arduino, cfg: config.Settings, path: Path, mode: str, idle: Idle) -> str:
+def play_track(
+    board: Arduino,
+    cfg: config.Settings,
+    path: Path,
+    mode: str,
+    idle: Idle,
+    fog_ctrl: FogControl,
+    play_bright: PlayBright,
+) -> str:
     """DONE — доиграл, STOPPED — остановили (Enter / Ctrl+C), FAILED — не смогли."""
     print(f"Загрузка {path.name}…")
     try:
@@ -396,11 +473,11 @@ def play_track(board: Arduino, cfg: config.Settings, path: Path, mode: str, idle
         return FAILED
 
     idle.stop()
-    print(f"Играет: {path.stem} | лента: {mode}")
-    print("q или Enter — в меню")
+    print(f"▶ {path.stem}  ·  {mode}  ·  лента {play_bright.describe()}  ·  пар {fog_ctrl.mode}")
+    print("  q или Enter — в меню")
     result = FAILED
     try:
-        if play(board, cfg, data, fs, mode):
+        if play(board, cfg, data, fs, mode, fog_ctrl, play_bright):
             print("Трек завершён")
             result = DONE
         else:
@@ -413,6 +490,7 @@ def play_track(board: Arduino, cfg: config.Settings, path: Path, mode: str, idle
     except sd.PortAudioError as e:
         print(f"Не получилось включить звук: {e}")
     finally:
+        play_bright.restore()
         board.off()   # лента, диод и реле — в ноль
     return result
 
@@ -453,12 +531,13 @@ class Playlist:
         return random.choice(fresh)
 
 
-def wait_next(nxt: Path, delay: float, idle: Idle) -> bool:
+def wait_next(nxt: Path, delay: float, idle: Idle, play_bright: PlayBright) -> bool:
     """Сообщает, что дальше. True — пора играть; False — нажали Enter / Ctrl+C."""
     print(f"Дальше: {nxt.stem} (через {delay:g} с, q или Enter — в меню)")
     if delay <= 0:
         return True
-    idle.start()   # пока ждём — фон
+    play_bright.restore()   # после песни — яркость подсветки, не l
+    idle.start()
     end = time.monotonic() + delay
     try:
         while time.monotonic() < end:
@@ -474,6 +553,8 @@ def play_queue(
     board: Arduino,
     cfg: config.Settings,
     idle: Idle,
+    fog_ctrl: FogControl,
+    play_bright: PlayBright,
     plist: Playlist,
     path: Path,
     mode: str,
@@ -481,13 +562,13 @@ def play_queue(
     """Играет трек, а потом (если включено) следующие. Возвращает, чем закончилось."""
     with STOP_KEY:   # q / Enter ловим всё время, пока играет очередь
         while True:
-            result = play_track(board, cfg, path, mode, idle)
+            result = play_track(board, cfg, path, mode, idle, fog_ctrl, play_bright)
             if result != DONE or not plist.autoplay:
                 return result
             nxt = plist.next(list_tracks(cfg.folder), path)
             if nxt is None:
                 return result
-            if not wait_next(nxt, cfg.next_delay, idle):
+            if not wait_next(nxt, cfg.next_delay, idle, play_bright):
                 return STOPPED
             path = nxt
 
@@ -502,43 +583,65 @@ def _number(text: str) -> float | None:
 def idle_command(low: str, idle: Idle) -> bool:
     """
     Команды фона в меню. True — команда распознана (даже если с ошибкой).
-      f            вкл/выкл        f flow   сменить вид
-      b 0.3        яркость         v 2      скорость
+      f            вкл/выкл        f flow         сменить вид
+      b 0.3        яркость         v 2            скорость
+      f flow b 0.1 несколько настроек в одной строке
     Русская раскладка: а = f, и = b, м = v.
     """
     words = low.split()
-    if not words:
+    if not words or words[0] not in IDLE_KEYS + BRIGHT_KEYS + SPEED_KEYS:
         return False
-    cmd, args = words[0], words[1:]
 
-    if cmd in IDLE_KEYS:
-        if not args:
-            idle.toggle()
-        elif args[0] in config.IDLE_MODES:
-            idle.set_mode(args[0])
-        else:
-            print("Фон: " + ", ".join(config.IDLE_MODES))
-        return True
+    i = 0
+    notes: list[str] = []
+    while i < len(words):
+        w = words[i]
 
-    if cmd in BRIGHT_KEYS or cmd in SPEED_KEYS:
-        value = _number(args[0]) if args else None
-        if cmd in BRIGHT_KEYS:
+        if w in IDLE_KEYS:
+            nxt = words[i + 1] if i + 1 < len(words) else None
+            if nxt in config.IDLE_MODES:
+                idle.set_mode(nxt)
+                notes.append(f"вид {nxt}")
+                i += 2
+            elif nxt in BRIGHT_KEYS + SPEED_KEYS:
+                i += 1   # «f b 0.3» — дальше яркость/скорость, без переключения
+            elif nxt is None:
+                idle.toggle()
+                notes.append("фон " + ("выкл" if idle.mode == "off" else idle.mode))
+                i += 1
+            else:
+                print("Фон: " + ", ".join(config.IDLE_MODES))
+                return True
+            continue
+
+        if w in BRIGHT_KEYS:
+            value = _number(words[i + 1]) if i + 1 < len(words) else None
             if value is not None and 1 < value <= 100:
                 value /= 100   # "30" = 30 %
             if value is None or not 0 <= value <= 1:
                 print("Яркость: число от 0 до 1, например: b 0.3")
-            else:
-                idle.brightness = value
-                print(f"Яркость фона {value:g}")
-        else:
+                return True
+            idle.brightness = value
+            notes.append(f"яркость {value:g}")
+            i += 2
+            continue
+
+        if w in SPEED_KEYS:
+            value = _number(words[i + 1]) if i + 1 < len(words) else None
             if value is None or not 0.1 <= value <= 10:
                 print("Скорость: число от 0.1 до 10, например: v 2")
-            else:
-                idle.speed = value
-                print(f"Скорость фона {value:g}")
+                return True
+            idle.speed = value
+            notes.append(f"скорость {value:g}")
+            i += 2
+            continue
+
+        print("Не поняла: " + w)
         return True
 
-    return False
+    if notes:
+        print("Подсветка: " + ", ".join(notes))
+    return True
 
 
 def queue_command(low: str, plist: Playlist) -> bool:
@@ -570,9 +673,7 @@ def steam_command(low: str, board: Arduino) -> bool:
     words = low.split()
     if not words or words[0] not in STEAM_KEYS:
         return False
-    if board.version < SKETCH_VERSION:
-        print("Это умеет только новый скетч: залей music_led/music_led.ino заново.")
-    elif len(words) > 1 and words[1] not in ("off", "on"):
+    if len(words) > 1 and words[1] not in ("off", "on"):
         print("s — пар идёт, выключить;  s off — пар уже выключен")
     elif len(words) > 1 and words[1] == "off":
         print("Запомнила: пар выключен." if board.steam_sync(False) else "Не отправилось.")
@@ -581,28 +682,125 @@ def steam_command(low: str, board: Arduino) -> bool:
     return True
 
 
-def menu(board: Arduino, cfg: config.Settings, idle: Idle, plist: Playlist) -> None:
+def fog_command(low: str, fog_ctrl: FogControl) -> bool:
+    """
+    t                    следующий режим: off → low → normal → high
+    t low|normal|high|off  конкретный режим
+    Русская раскладка: е = t.
+    """
+    words = low.split()
+    if not words or words[0] not in FOG_KEYS:
+        return False
+    if len(words) == 1:
+        fog_ctrl.cycle()
+    else:
+        mode = FOG_MODE_ALIASES.get(words[1])
+        if mode is None:
+            print("Пар: low / normal / high / off")
+            return True
+        fog_ctrl.set_mode(mode)
+    print(f"Пар в песнях: {fog_ctrl.mode}")
+    return True
+
+
+def strip_command(low: str, play_bright: PlayBright) -> bool:
+    """l 0.7 — яркость ленты во время песни (0..1). Русская раскладка: д = l."""
+    words = low.split()
+    if not words or words[0] not in STRIP_KEYS:
+        return False
+    if len(words) == 1:
+        print(f"Яркость ленты в песнях {play_bright.describe()}  (например: l 0.7)")
+        return True
+    value = _number(words[1])
+    if value is not None and 1 < value <= 100:
+        value /= 100
+    if value is None or not 0 <= value <= 1:
+        print("Яркость ленты: число от 0 до 1, например: l 0.7")
+        return True
+    play_bright.brightness = value
+    print(f"Яркость ленты в песнях {value:g}")
+    return True
+
+
+HELP_WORDS = ("h", "help", "?", "справка", "р")
+
+
+def print_help() -> None:
+    print(
+        "── команды ──────────────────────────\n"
+        "  играть\n"
+        "    3 / кукла     номер или часть названия\n"
+        "    2 center      трек + режим ленты\n"
+        "    p             первый трек (или случайный, если включён r)\n"
+        "    p r           сразу случайный трек\n"
+        "  очередь (сами музыку не запускают)\n"
+        "    a             дальше сам после трека\n"
+        "    r             случайный порядок\n"
+        "  яркость\n"
+        "    l 0.7         лента во время песни (0..1)\n"
+        "    b 0.3         подсветка после песни / в меню (0..1)\n"
+        "  подсветка\n"
+        "    f             вкл / выкл\n"
+        "    f flow        вид: flow, rainbow, glow, off\n"
+        "    v 2           скорость (1 — обычная)\n"
+        "    f flow b 0.1  можно в одной строке\n"
+        "  пар в песнях\n"
+        "    t             следующий режим (off → low → normal → high)\n"
+        "    t low         или: normal / high / off\n"
+        "    s             пар уже идёт — выключить сейчас\n"
+        "    s off         пар уже выкл — только запомнить\n"
+        "  выход\n"
+        "    q / Enter     во время песни — в меню\n"
+        "    Ctrl+C        из меню — выход из программы\n"
+        "    Enter         в меню — снова список\n"
+        "    h             эта справка\n"
+    )
+
+
+def print_tracks(tracks: list[Path], folder: Path) -> None:
+    print()
+    print("── треки ─────────────────────────────")
+    if not tracks:
+        print(f"  (пусто: положи mp3 в {folder.name}/)")
+        return
+    width = len(str(len(tracks)))
+    for n, track in enumerate(tracks, 1):
+        print(f"  {n:>{width}}. {track.stem}")
+
+
+def print_status(
+    mode: str,
+    idle: Idle,
+    fog_ctrl: FogControl,
+    play_bright: PlayBright,
+    plist: Playlist,
+) -> None:
+    print(
+        f"── сейчас: {mode} · лента {play_bright.describe()} · "
+        f"подсветка {idle.describe()} · пар {fog_ctrl.mode} · {plist.describe()}"
+    )
+
+
+def menu(
+    board: Arduino,
+    cfg: config.Settings,
+    idle: Idle,
+    fog_ctrl: FogControl,
+    play_bright: PlayBright,
+    plist: Playlist,
+) -> None:
     mode = cfg.mode
     show_list = True
     while True:
         tracks = list_tracks(cfg.folder)
+        play_bright.restore()   # в меню лента на яркости подсветки (b), не l
         idle.start()
 
         if show_list:
-            print()
-            if not tracks:
-                print(f"В папке {cfg.folder.name}/ нет mp3. Положи туда треки и нажми Enter.")
-            for n, track in enumerate(tracks, 1):
-                print(f"  {n}. {track.stem}")
-            print('Номер или часть названия, можно с режимом: "2 center"')
-            print("Enter — список, Ctrl+C — выход из программы")
-            print("Играть: p — первый трек (или случайный, если включён r), p r — сразу случайный")
-            print("Настройки очереди (музыку сами не запускают): a — дальше сам, r — случайный порядок")
-            print("Фон: f — вкл/выкл, f flow|rainbow|glow|off — вид,")
-            print("     b 0.3 — яркость (0..1), v 2 — скорость (1 — обычная)")
-            print("Пар: s — пар идёт, а плата не знает: выключить (s off — пар уже выключен)")
+            print_tracks(tracks, cfg.folder)
+            print_help()
         show_list = False
-        print(f"Лента: {mode} | фон: {idle.describe()} | после трека: {plist.describe()}")
+        print_status(mode, idle, fog_ctrl, play_bright, plist)
 
         try:
             text = input("> ").strip()
@@ -610,10 +808,19 @@ def menu(board: Arduino, cfg: config.Settings, idle: Idle, plist: Playlist) -> N
             return
         low = text.casefold()
 
-        if low in QUIT_WORDS:
-            print("В меню q ничего не делает. Выход из программы — Ctrl+C.")
+        if low in HELP_WORDS:
+            print_help()
             continue
-        if idle_command(low, idle) or queue_command(low, plist) or steam_command(low, board):
+        if low in QUIT_WORDS:
+            print("В меню q ничего не делает. Во время песни q — в меню; выход из программы — Ctrl+C.")
+            continue
+        if (
+            idle_command(low, idle)
+            or queue_command(low, plist)
+            or fog_command(low, fog_ctrl)
+            or strip_command(low, play_bright)
+            or steam_command(low, board)
+        ):
             continue
 
         words = text.split()
@@ -640,7 +847,7 @@ def menu(board: Arduino, cfg: config.Settings, idle: Idle, plist: Playlist) -> N
                 print(e)
                 continue
         plist.reset()
-        play_queue(board, cfg, idle, plist, path, mode)
+        play_queue(board, cfg, idle, fog_ctrl, play_bright, plist, path, mode)
         show_list = True
 
 
@@ -653,7 +860,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("track", nargs="?", help="номер, имя или часть имени трека")
     p.add_argument("--file", help="то же, что track")
     p.add_argument("--mode", choices=config.MODES, help="режим ленты")
-    p.add_argument("--idle", choices=config.IDLE_MODES, help="фон без музыки")
+    p.add_argument("--idle", choices=config.IDLE_MODES, help="подсветка без музыки")
+    p.add_argument("--fog", choices=config.FOG_MODES, help="пар в песнях: off|low|normal|high")
     p.add_argument("--shuffle", action="store_true", help="следующий трек случайный")
     p.add_argument("--no-autoplay", action="store_true", help="не включать следующий трек сам")
     p.add_argument("--sensitivity", type=float)
@@ -674,6 +882,13 @@ def main() -> int:
         cfg.mode = args.mode
     if args.idle:
         cfg.idle_mode = args.idle
+    if args.fog:
+        cfg.fog_mode = args.fog
+        preset = config.FOG_PRESETS[args.fog]
+        cfg.fog_enabled = preset["enabled"]
+        cfg.fog_mult = float(preset["mult"])
+        cfg.fog_cooldown = float(preset["cooldown"])
+        cfg.fog_duration = float(preset["duration"])
     if args.shuffle:
         cfg.shuffle = True
     if args.no_autoplay:
@@ -700,19 +915,16 @@ def main() -> int:
         print(f"Подключаюсь к Arduino ({cfg.port})…")
         board = Arduino(cfg.port, cfg.num_leds)
         print(f"Arduino: {board.port}, диодов горит {cfg.num_leds} из {board.max_leds}")
-        if board.version < SKETCH_VERSION:
-            print(
-                "ВНИМАНИЕ: в Arduino старый скетч, пар будет работать неправильно.\n"
-                "Залей music_led/music_led.ino заново (Arduino IDE → Upload)."
-            )
         idle = Idle(board, cfg.idle_mode, cfg.idle_brightness, cfg.idle_speed)
+        fog_ctrl = FogControl.from_settings(cfg)
+        play_bright = PlayBright(cfg.brightness, cfg.max_bright, cfg.num_leds)
         plist = Playlist(cfg.autoplay, cfg.shuffle)
         if track is not None:
             # трек из командной строки; Enter во время игры — в меню
-            if play_queue(board, cfg, idle, plist, track, cfg.mode) == STOPPED:
-                menu(board, cfg, idle, plist)
+            if play_queue(board, cfg, idle, fog_ctrl, play_bright, plist, track, cfg.mode) == STOPPED:
+                menu(board, cfg, idle, fog_ctrl, play_bright, plist)
         else:
-            menu(board, cfg, idle, plist)
+            menu(board, cfg, idle, fog_ctrl, play_bright, plist)
     except ArduinoError as e:
         print(e)
         return 1
